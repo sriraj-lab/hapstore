@@ -68,8 +68,7 @@ class HapStoreDosageBatch:
 
     def window_matrix(self, request_id: Hashable) -> np.ndarray:
         """Return the dosage matrix for one request in its original order."""
-        cols = self.request_columns[request_id]
-        return np.asarray(self.matrix[:, cols], dtype=self.matrix.dtype)
+        return _copy_columns(self.matrix, self.request_columns[request_id])
 
     def project(self, request_id: Hashable, weights: np.ndarray) -> np.ndarray:
         """Multiply one request's dosage matrix by a one-dimensional weight vector."""
@@ -80,7 +79,7 @@ class HapStoreDosageBatch:
                 f"weights for request {request_id!r} must have shape ({cols.shape[0]},), "
                 f"got {w.shape}"
             )
-        return np.asarray(self.matrix[:, cols] @ w, dtype=self.matrix.dtype)
+        return np.asarray(_copy_columns(self.matrix, cols) @ w, dtype=self.matrix.dtype)
 
 
 @dataclass(frozen=True)
@@ -107,7 +106,7 @@ class HapStoreHaplotypeBatch:
 
     def window_matrix(self, request_id: Hashable) -> np.ndarray:
         """Return the haplotype matrix for one request in its original order."""
-        return np.asarray(self.matrix[:, self.request_columns[request_id]], dtype=np.uint8)
+        return _copy_columns(self.matrix, self.request_columns[request_id])
 
 
 @dataclass(frozen=True)
@@ -1137,11 +1136,11 @@ class HapStore:
             tile_convert_sec = time.perf_counter() - convert_start
             return sample_group.out_positions, variant_group.out_positions, values, tile_read_sec, tile_convert_sec
 
+        metrics_lock = threading.Lock()
+
         def assign_tile(tile: tuple[np.ndarray, np.ndarray, np.ndarray, float, float]) -> None:
             nonlocal read_sec, convert_sec, assign_sec
             out_rows, out_cols, values, tile_read_sec, tile_convert_sec = tile
-            read_sec += float(tile_read_sec)
-            convert_sec += float(tile_convert_sec)
             assign_start = time.perf_counter()
             row_sel = _index_selector(out_rows)
             if output == "haplotypes":
@@ -1151,7 +1150,15 @@ class HapStore:
                     else _haplotype_rows(out_rows)
                 )
             _assign(out, row_sel, _index_selector(out_cols), values)
-            assign_sec += time.perf_counter() - assign_start
+            tile_assign_sec = time.perf_counter() - assign_start
+            with metrics_lock:
+                read_sec += float(tile_read_sec)
+                convert_sec += float(tile_convert_sec)
+                assign_sec += tile_assign_sec
+
+        def read_and_assign(sample_group: _ReadGroup, variant_group: _ReadGroup) -> None:
+            # Tiles cover disjoint output coordinates, so reader threads write them directly.
+            assign_tile(read_tile(sample_group, variant_group))
 
         max_in_flight_tiles = 1
         if total_tasks <= 1:
@@ -1163,22 +1170,22 @@ class HapStore:
                 for sample_group in sample_groups
                 for variant_group in variant_groups
             )
-            # Read tiles concurrently and assign each completed tile into its
-            # disjoint output coordinates.
+            # Each reader thread reads a tile and writes it into its disjoint
+            # output coordinates; the caller only keeps the in-flight bound.
             with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="hapstore-read") as pool:
                 pending = set()
                 for _ in range(max_in_flight_tiles):
                     sample_group, variant_group = next(task_iter)
-                    pending.add(pool.submit(read_tile, sample_group, variant_group))
+                    pending.add(pool.submit(read_and_assign, sample_group, variant_group))
                 while pending:
                     completed, pending = wait(pending, return_when=FIRST_COMPLETED)
                     for future in completed:
-                        assign_tile(future.result())
+                        future.result()
                         try:
                             sample_group, variant_group = next(task_iter)
                         except StopIteration:
                             continue
-                        pending.add(pool.submit(read_tile, sample_group, variant_group))
+                        pending.add(pool.submit(read_and_assign, sample_group, variant_group))
         self._last_read_metrics = {
             "backend": "threaded",
             "dataset": arr_name,
@@ -2461,6 +2468,20 @@ def _take(block: np.ndarray, rows: slice | np.ndarray, cols: slice | np.ndarray)
     if isinstance(rows, slice) or isinstance(cols, slice):
         return block[rows, cols]
     return block[np.ix_(rows, cols)]
+
+
+def _copy_columns(matrix: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """C-ordered copy of ``matrix[:, cols]``.
+
+    Consecutive increasing columns (a genomic window in a sorted union) are
+    copied as one slice; other selections use ``np.take``. Both are much faster
+    than column fancy indexing on a wide row-major matrix, which also returns
+    a column-major result.
+    """
+    sel = _index_selector(cols)
+    if isinstance(sel, slice):
+        return np.array(matrix[:, sel], order="C", copy=True)
+    return np.take(matrix, np.asarray(sel, dtype=np.intp), axis=1)
 
 
 def _assign(out: np.ndarray, rows: slice | np.ndarray, cols: slice | np.ndarray, values: np.ndarray) -> None:

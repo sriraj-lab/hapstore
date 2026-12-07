@@ -880,3 +880,50 @@ def test_index_selector_and_haplotype_rows():
     assert isinstance(store_module._index_selector(np.asarray([3, 5])), np.ndarray)
     assert isinstance(store_module._index_selector(np.asarray([4, 3])), np.ndarray)
     np.testing.assert_array_equal(store_module._haplotype_rows(np.asarray([2, 0])), [4, 5, 0, 1])
+
+
+@pytest.mark.parametrize("output", ["haplotypes", "dosages"])
+def test_threaded_read_copies_tiles_in_reader_threads(tmp_path, monkeypatch, output):
+    """Tiles are written into the output by the reader threads, not serially by the caller."""
+    import threading
+
+    store, haps = _random_haplotype_store(tmp_path)
+    monkeypatch.setenv("HAPSTORE_READ_VARIANT_GROUP_CHUNKS", "1")
+    monkeypatch.setenv("HAPSTORE_READ_SAMPLE_GROUP_CHUNKS", "1")
+    threads: list[str] = []
+    original_assign = store_module._assign
+
+    def recording_assign(*args, **kwargs):
+        threads.append(threading.current_thread().name)
+        return original_assign(*args, **kwargs)
+
+    monkeypatch.setattr(store_module, "_assign", recording_assign)
+    samples, variants = list(range(37)), list(range(23))
+    if output == "haplotypes":
+        got = store.read_haplotypes("1", variant_indices=variants, sample_indices=samples, workers=4)
+        np.testing.assert_array_equal(got, _expected_haplotypes(haps, samples, variants))
+    else:
+        got = store.read_dosages("1", variant_indices=variants, sample_indices=samples, workers=4, dtype="uint8",
+                                 missing="sentinel")
+        np.testing.assert_array_equal(got, haps[0::2] + haps[1::2])
+    assert store.last_read_metrics["n_tiles"] > 1
+    assert threads and all(name.startswith("hapstore-read") for name in threads)
+
+
+@pytest.mark.parametrize("columns", [list(range(3, 15)), list(range(14, 2, -1)), [3, 4, 4, 5], [3, 5, 9], [7]])
+def test_batch_window_matrix_returns_independent_copy(tmp_path, columns):
+    """window_matrix equals the indexed union columns for consecutive and other orders, and never aliases the union."""
+    store, haps = _random_haplotype_store(tmp_path)
+    samples = [4, 1, 9, 30]
+    hb = store.read_haplotype_batch("1", [("w", columns), ("x", [0, 20])], sample_indices=samples, workers=2)
+    got = hb.window_matrix("w")
+    np.testing.assert_array_equal(got, _expected_haplotypes(haps, samples, columns))
+    assert got.dtype == np.uint8 and got.flags.c_contiguous and not np.shares_memory(got, hb.matrix)
+
+    db = store.read_dosage_batch("1", [("w", columns), ("x", [0, 20])], sample_indices=samples, workers=2)
+    expected = store.read_dosages("1", variant_indices=columns, sample_indices=samples, workers=1)
+    dm = db.window_matrix("w")
+    np.testing.assert_allclose(dm, expected, equal_nan=True)
+    assert dm.flags.c_contiguous and not np.shares_memory(dm, db.matrix)
+    weights = np.linspace(-1.0, 1.0, len(columns)).astype(np.float32)
+    np.testing.assert_allclose(db.project("w", weights), expected @ weights, rtol=1e-6)
