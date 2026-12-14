@@ -352,3 +352,44 @@ def test_read_sample_ids_parses_iid_only_psam_layout(tmp_path):
     )
 
     assert read_sample_ids(psam_path) == ["AFR_syn1", "AFR_syn2"]
+
+
+def test_partition_pgen_variant_shards_aligns_to_chunks():
+    from hapstore.pgen import _partition_pgen_variant_shards
+
+    shards = _partition_pgen_variant_shards(n_variants=2550, workers=4, chunk_variant_size=100)
+    assert [s[0] for s in shards] == [0, 1, 2, 3]
+    assert shards[0][1] == 0 and shards[-1][2] == 2550
+    assert all(a[2] == b[1] for a, b in zip(shards, shards[1:]))
+    assert all(s[1] % 100 == 0 for s in shards)
+
+    assert _partition_pgen_variant_shards(n_variants=150, workers=4, chunk_variant_size=100) == [(0, 0, 100), (1, 100, 150)]
+    # a single chunk cannot be split on chunk boundaries: equal variant counts as before
+    assert _partition_pgen_variant_shards(n_variants=80, workers=4, chunk_variant_size=100) == [
+        (0, 0, 20), (1, 20, 40), (2, 40, 60), (3, 60, 80)
+    ]
+
+
+def test_ingest_pgen_parallel_chunk_aligned_matches_serial_and_logs_progress(tmp_path, caplog, capfd):
+    rng = np.random.default_rng(11)
+    allele_rows = rng.integers(0, 2, size=(23, 10), dtype=np.int32)     # 23 variants, 5 samples
+    prefix = _write_triplet(tmp_path / "aligned", allele_rows=allele_rows)
+
+    serial = ingest_pgen(
+        pgen_prefix=prefix, output_zarr=tmp_path / "aligned_serial.zarr", chrom="1",
+        variant_block_size=3, workers=1, chunk_variant_size=4, chunk_haplotype_size=4,
+    )
+    caplog.set_level("INFO")
+    parallel = ingest_pgen(
+        pgen_prefix=prefix, output_zarr=tmp_path / "aligned_parallel.zarr", chrom="1",
+        variant_block_size=3, workers=3, chunk_variant_size=4, chunk_haplotype_size=4,
+    )
+
+    np.testing.assert_array_equal(parallel.haplotypes("1"), allele_rows.T.astype(np.uint8))
+    np.testing.assert_array_equal(serial.haplotypes("1"), parallel.haplotypes("1"))
+    assert serial.variant_info("1")["vid"] == parallel.variant_info("1")["vid"]
+    assert parallel.attrs("1")["extra"]["parallel_mode"] == "pgen_sharded_streaming"
+    assert "shard 3/3 done" in caplog.text
+    assert "join done" in caplog.text
+    assert "Falling back to serial variant-axis concat" not in caplog.text
+    assert "COPY_FASTPATH axis=variants" in capfd.readouterr().out

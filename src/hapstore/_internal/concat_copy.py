@@ -3,8 +3,11 @@
 Write plans map each source onto a disjoint output interval. Parallel sample
 concatenation normally assigns whole sources to workers; when a source boundary
 falls inside an output chunk, ownership switches to complete output haplotype
-chunks so two processes never write the same chunk. Compatible compressed Zarr
-chunks can be copied directly when genotype materialization is not requested.
+chunks so two processes never write the same chunk. Parallel variant
+concatenation assigns whole sources to workers only when every source boundary
+is an output variant-chunk boundary (the coordinator checks this). Compatible
+compressed Zarr chunks can be copied directly, along either axis, when genotype
+materialization is not requested.
 """
 
 from __future__ import annotations
@@ -86,8 +89,9 @@ def _copy_dense_matrices(
 
     Source-owned parallel writes are safe when each sample-concat source ends
     on an output haplotype chunk boundary. Otherwise, complete output chunks
-    become the work units. The public coordinator currently passes one worker
-    for variant concat and whenever output genotypes are requested.
+    become the work units. The public coordinator passes one worker for
+    variant concat unless every source boundary is an output variant-chunk
+    boundary, and whenever sample concat materializes genotypes.
     """
 
     if n_workers <= 1:
@@ -149,7 +153,9 @@ def _copy_dense_matrices(
             )
         logger.info("COPY_START n_sources=%d n_workers=%d axis=%s", len(plans), n_workers, axis)
         with ctx.Pool(processes=int(n_workers)) as pool:
-            pool.map(_worker_copy_source_star, args)
+            for n_done, _ in enumerate(pool.imap_unordered(_worker_copy_source_star, args), start=1):
+                if n_done % max(1, len(args) // 10) == 0 or n_done == len(args):
+                    logger.info("COPY_PROGRESS %d/%d sources copied axis=%s", n_done, len(args), axis)
         logger.info("COPY_DONE n_sources=%d axis=%s", len(plans), axis)
     finally:
         listener.stop()
@@ -250,6 +256,50 @@ def _try_direct_copy_source_chunks(
             src_chunk_index=int(src_chunk0 + delta),
             out_chunk_index=int(out_chunk0 + delta),
         )
+    return True
+
+
+def _try_direct_copy_variant_source(
+    *,
+    src_haps: Any,
+    out_haps: Any,
+    out_variant_offset: int,
+    store_genotypes: bool,
+    logger: logging.Logger,
+) -> bool:
+    """Copy a source's encoded chunks into a chunk-aligned output variant interval.
+
+    Valid when both arrays share chunk shape, codec and haplotype count, the
+    source starts on an output chunk boundary, and it holds a whole number of
+    chunks or ends exactly at the output's last variant (its edge chunk then
+    maps onto the output's edge chunk of the same width).
+    """
+
+    if store_genotypes or not _arrays_support_direct_chunk_copy(src_haps, out_haps):
+        return False
+    if int(src_haps.shape[0]) != int(out_haps.shape[0]):
+        return False
+    var_chunk = int(src_haps.chunks[1])
+    src_n_vars = int(src_haps.shape[1])
+    if var_chunk <= 0 or int(out_variant_offset) % var_chunk != 0:
+        return False
+    if src_n_vars % var_chunk != 0 and int(out_variant_offset) + src_n_vars != int(out_haps.shape[1]):
+        return False
+
+    out_chunk0 = int(out_variant_offset) // var_chunk
+    n_hap_chunks = -(-int(src_haps.shape[0]) // int(src_haps.chunks[0]))
+    n_var_chunks = -(-src_n_vars // var_chunk)
+    logger.info(
+        "COPY_FASTPATH axis=variants mode=source_chunks out_variant_offset=%d n_var_chunks=%d",
+        int(out_variant_offset),
+        int(n_var_chunks),
+    )
+    for hap_chunk_index in range(n_hap_chunks):
+        for var_chunk_index in range(n_var_chunks):
+            src_key = src_haps._chunk_key((hap_chunk_index, var_chunk_index))
+            if src_key in src_haps.chunk_store:
+                out_key = out_haps._chunk_key((hap_chunk_index, out_chunk0 + var_chunk_index))
+                out_haps.chunk_store[out_key] = src_haps.chunk_store[src_key]
     return True
 
 
@@ -540,6 +590,16 @@ def _worker_copy_source(
                     geno_out[sample0:sample1, v0:v1] = _haplotypes_to_genotypes(h_block)
 
     else:
+        if _try_direct_copy_variant_source(
+            src_haps=src_haps,
+            out_haps=out_haps,
+            out_variant_offset=int(out_variant_offset),
+            store_genotypes=bool(store_genotypes),
+            logger=logger,
+        ):
+            logger.info("COPY_DONE source=%s axis=%s", str(source_path), axis)
+            return
+
         out_var0 = int(out_variant_offset)
         out_n_haps = int(out_haps.shape[0])
         for h0 in range(0, out_n_haps, hap_chunk):

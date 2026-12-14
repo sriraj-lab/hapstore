@@ -332,3 +332,95 @@ def test_overwrite_and_tmp_suffix_behavior(tmp_path, synthetic_arrays):
         validate="spot",
         overwrite=True,
     )
+
+
+def _variant_source(tmp_path, name, h, pos0, sample_ids, chunk_variant_size, chunk_haplotype_size):
+    n = int(h.shape[1])
+    return ingest_arrays(
+        output_zarr=tmp_path / f"{name}.zarr",
+        chrom="chr21",
+        haplotypes=h,
+        variant_pos=(np.arange(pos0, pos0 + n, dtype=np.int64) + 1) * 10,
+        sample_ids=sample_ids,
+        ref=np.asarray(["A"] * n, dtype=object),
+        alt=np.asarray(["G"] * n, dtype=object),
+        vid=np.asarray([f"v{pos0 + i}" for i in range(n)], dtype=object),
+        chunk_variant_size=chunk_variant_size,
+        chunk_haplotype_size=chunk_haplotype_size,
+        compression_level=3,
+    )
+
+
+def _concat_variants(tmp_path, name, sources, n_workers, chunk_variant_size, chunk_haplotype_size):
+    out = tmp_path / f"{name}.zarr"
+    concat_hapstores(
+        input_stores=[s.path for s in sources],
+        output_store=out,
+        chrom="chr21",
+        axis="variants",
+        validate="full",
+        n_workers=n_workers,
+        chunk_variant_size=chunk_variant_size,
+        chunk_haplotype_size=chunk_haplotype_size,
+        compression_level=3,
+    )
+    return HapStore(out, mode="r")
+
+
+def test_concat_variants_chunk_aligned_parallel_copies_chunks_and_matches_serial(tmp_path, capfd, caplog):
+    rng = np.random.default_rng(7)
+    sample_ids = np.asarray([f"s{i}" for i in range(5)], dtype=object)   # 10 haplotypes: hap chunks 4, 4, 2 (edge)
+    widths = [4, 2, 6, 3]                                                  # whole chunks of 2, then a 3-wide last source
+    hs = [rng.integers(0, 2, size=(10, w), dtype=np.uint8) for w in widths]
+    sources, pos = [], 0
+    for i, h in enumerate(hs):
+        sources.append(_variant_source(tmp_path, f"src{i}", h, pos, sample_ids, 2, 4))
+        pos += h.shape[1]
+
+    serial = _concat_variants(tmp_path, "serial", sources, 1, 2, 4)
+    caplog.set_level("INFO")
+    parallel = _concat_variants(tmp_path, "parallel", sources, 3, 2, 4)
+
+    expected = np.concatenate(hs, axis=1)
+    np.testing.assert_array_equal(serial.haplotypes("chr21"), expected)
+    np.testing.assert_array_equal(parallel.haplotypes("chr21"), expected)
+    assert parallel.variant_info("chr21")["vid"] == serial.variant_info("chr21")["vid"]
+    assert parallel.attrs("chr21")["n_variants"] == sum(widths)
+    assert "COPY_FASTPATH axis=variants mode=source_chunks" in capfd.readouterr().out   # from the worker processes
+    assert "COPY_PROGRESS 4/4 sources copied axis=variants" in caplog.text
+    assert "Falling back to serial variant-axis concat" not in caplog.text
+
+
+def test_concat_variants_misaligned_sources_fall_back_to_serial(tmp_path, caplog):
+    rng = np.random.default_rng(8)
+    sample_ids = np.asarray(["s1", "s2"], dtype=object)
+    hs = [rng.integers(0, 2, size=(4, w), dtype=np.uint8) for w in (3, 2, 3)]   # first boundary inside a chunk of 2
+    sources, pos = [], 0
+    for i, h in enumerate(hs):
+        sources.append(_variant_source(tmp_path, f"mis{i}", h, pos, sample_ids, 2, 4))
+        pos += h.shape[1]
+
+    caplog.set_level("INFO")
+    out = _concat_variants(tmp_path, "mis_out", sources, 3, 2, 4)
+
+    np.testing.assert_array_equal(out.haplotypes("chr21"), np.concatenate(hs, axis=1))
+    assert "Falling back to serial variant-axis concat" in caplog.text
+
+
+def test_concat_variants_direct_copy_skipped_when_codec_differs(tmp_path):
+    rng = np.random.default_rng(9)
+    sample_ids = np.asarray(["s1", "s2"], dtype=object)
+    hs = [rng.integers(0, 2, size=(4, w), dtype=np.uint8) for w in (2, 2)]
+    sources = [_variant_source(tmp_path, f"codec{i}", h, 2 * i, sample_ids, 2, 4) for i, h in enumerate(hs)]
+    out = tmp_path / "codec_out.zarr"
+    concat_hapstores(
+        input_stores=[s.path for s in sources],
+        output_store=out,
+        chrom="chr21",
+        axis="variants",
+        n_workers=2,
+        chunk_variant_size=2,
+        chunk_haplotype_size=4,
+        compression_level=5,          # re-encoded: chunks cannot be copied, values must still match
+    )
+    np.testing.assert_array_equal(HapStore(out, mode="r").haplotypes("chr21"), np.concatenate(hs, axis=1))

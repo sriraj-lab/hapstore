@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import logging
 import multiprocessing as mp
 from pathlib import Path
 import shutil
@@ -721,6 +722,10 @@ def ingest_pgen(
         Serial ingestion streams blocks directly into the destination.
         Parallel ingestion creates one temporary HapStore per contiguous
         variant range and concatenates those stores along the variant axis.
+        Ranges start on multiples of ``chunk_variant_size`` whenever the
+        chromosome spans at least two chunks, so the join copies encoded
+        chunks with ``workers`` processes instead of re-encoding serially.
+        Progress (shards done, time left, join time) is logged at INFO.
     """
     if not strict_biallelic:
         raise ValueError("HapStore PGEN ingest supports biallelic hardcalls only; strict_biallelic=False is unsupported")
@@ -888,9 +893,27 @@ def _scan_pgen_metadata(
     )
 
 
-def _partition_pgen_variant_shards(*, n_variants: int, workers: int) -> list[tuple[int, int, int]]:
+def _partition_pgen_variant_shards(
+    *, n_variants: int, workers: int, chunk_variant_size: int | None = None
+) -> list[tuple[int, int, int]]:
+    """Split ``[0, n_variants)`` into at most ``workers`` contiguous shards.
+
+    With ``chunk_variant_size``, shard boundaries fall on multiples of it, so
+    no two shards share an output variant chunk and the join can copy encoded
+    chunks in parallel. When that leaves fewer than two shards, the split falls
+    back to equal variant counts (boundaries anywhere, serial join).
+    """
     if int(n_variants) <= 0:
         raise ValueError(f"n_variants must be > 0, got {n_variants}")
+    if chunk_variant_size is not None and int(chunk_variant_size) > 0:
+        chunk = int(chunk_variant_size)
+        n_chunks = -(-int(n_variants) // chunk)
+        if min(int(workers), n_chunks) >= 2:
+            chunk_parts = [arr for arr in np.array_split(np.arange(n_chunks, dtype=np.int64), int(workers)) if arr.size > 0]
+            return [
+                (int(shard_index), int(part[0]) * chunk, min(int(n_variants), (int(part[-1]) + 1) * chunk))
+                for shard_index, part in enumerate(chunk_parts)
+            ]
     parts = [arr for arr in np.array_split(np.arange(int(n_variants), dtype=np.int64), int(workers)) if arr.size > 0]
     return [
         (int(shard_index), int(part[0]), int(part[-1]) + 1)
@@ -974,9 +997,12 @@ def _ingest_pgen_parallel(
 
     Metadata is preflighted once before workers launch. Each worker streams a
     disjoint, contiguous variant range into a temporary HapStore while using
-    the same selected samples and sample order. The completed stores are then
-    concatenated serially along the variant axis, and per-shard unphased-
-    genotype counts are summed into the final chromosome metadata.
+    the same selected samples and sample order. Shard boundaries fall on
+    multiples of ``chunk_variant_size`` when that leaves at least two shards,
+    so the completed stores are joined along the variant axis in parallel by
+    copying encoded chunks; otherwise the join is serial. Per-shard unphased-
+    genotype counts are summed into the final chromosome metadata. Progress is
+    logged at INFO as each shard finishes and around the join.
     """
     positions, _ref, _alt, _vid = _scan_pgen_metadata(
         pgen_path=pgen_path,
@@ -988,7 +1014,9 @@ def _ingest_pgen_parallel(
     if n_variants <= 0:
         raise ValueError(f"no variants found in {pgen_path}")
 
-    shard_specs = _partition_pgen_variant_shards(n_variants=n_variants, workers=int(workers))
+    shard_specs = _partition_pgen_variant_shards(
+        n_variants=n_variants, workers=int(workers), chunk_variant_size=int(chunk_variant_size)
+    )
     if len(shard_specs) <= 1:
         return ingest_pgen(
             pgen_prefix=_normalize_pgen_prefix(pgen_path),
@@ -1050,17 +1078,33 @@ def _ingest_pgen_parallel(
                     )
                 )
 
+            logger = logging.getLogger(__name__)
+            n_shards = len(futures)
+            logger.info(
+                "PGEN ingest %s: %d variants in %d shards, %d workers", chrom_key, n_variants, n_shards,
+                min(int(workers), n_shards),
+            )
+            started = time.monotonic()
+            for n_done, fut in enumerate(concurrent.futures.as_completed(futures), start=1):
+                fut.result()
+                elapsed = time.monotonic() - started
+                logger.info(
+                    "PGEN ingest %s: shard %d/%d done, %.0f s elapsed, about %.0f s to go",
+                    chrom_key, n_done, n_shards, elapsed, elapsed * (n_shards - n_done) / n_done,
+                )
             shard_results = [fut.result() for fut in futures]
 
         attrs_payload["unphased_gt_count"] = int(sum(unphased for _, unphased in shard_results))
         attrs_payload["parallel_mode"] = "pgen_sharded_streaming"
         attrs_payload["pgen_variant_block_size"] = int(variant_block_size)
+        join_started = time.monotonic()
+        logging.getLogger(__name__).info("PGEN ingest %s: joining %d shard stores", chrom_key, len(shard_store_paths))
         store = concat_hapstores(
             input_stores=shard_store_paths,
             output_store=output_zarr,
             chrom=chrom_key,
             axis="variants",
-            n_workers=1,
+            n_workers=min(int(workers), len(shard_store_paths)),
             chunk_variant_size=int(chunk_variant_size),
             chunk_haplotype_size=chunk_haplotype_size,
             chunk_sample_size=chunk_sample_size,
@@ -1068,6 +1112,9 @@ def _ingest_pgen_parallel(
             store_genotypes=bool(store_genotypes),
             attrs=attrs_payload,
             overwrite=True,
+        )
+        logging.getLogger(__name__).info(
+            "PGEN ingest %s: join done in %.0f s", chrom_key, time.monotonic() - join_started
         )
         return store
     finally:

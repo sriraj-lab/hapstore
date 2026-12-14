@@ -348,8 +348,10 @@ def concat_hapstores(
             ``"none"`` skips optional content checks. Structural checks and
             axis-defining sample checks still run for every mode.
         n_workers: Maximum copy workers. The count is capped by the number of
-            sources. Variant concat and sample concat with genotype
-            materialization currently use one worker.
+            sources. Variant concat runs in parallel only when every source
+            except the last holds a whole number of output variant chunks
+            (otherwise it falls back to one worker); sample concat with
+            genotype materialization uses one worker.
         compression_level: Output Zstandard level. Passing ``None`` inherits
             the level only when all source attributes agree.
         chunk_variant_size: Output variant chunk size. Passing ``None``
@@ -417,11 +419,6 @@ def concat_hapstores(
             store_genotypes=store_genotypes,
         )
         effective_workers = min(int(n_workers), len(sources))
-        if axis_norm == "variants" and effective_workers > 1:
-            logging.getLogger(__name__).info(
-                "Falling back to serial variant-axis concat because source boundaries can share output chunks"
-            )
-            effective_workers = 1
         if axis_norm == "samples" and store_genotypes and effective_workers > 1:
             logging.getLogger(__name__).info(
                 "Falling back to serial sample-axis concat while materializing genotypes"
@@ -832,6 +829,12 @@ def _concat_variants_into_store(
     variant_chunk = int(chunk_layout.variant)
     hap_chunk = int(chunk_layout.haplotype)
     sample_chunk_geno = int(chunk_layout.sample)
+
+    # Parallel copies are safe only when every source except the last ends on an
+    # output variant-chunk boundary, so no two workers write the same chunk.
+    if int(n_workers) > 1 and any(int(src.n_variants) % variant_chunk for src in sources[:-1]):
+        logger.info("Falling back to serial variant-axis concat because source boundaries can share output chunks")
+        n_workers = 1
 
     chrom_group = out.root.create_group(chrom_key)
     chrom_group.create_dataset(
